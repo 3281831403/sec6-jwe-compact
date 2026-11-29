@@ -49,9 +49,9 @@ def split_compact(token):
     if not isinstance(token, str):
         raise ValueError("invalid JWE")
     parts = token.split(".")
-    if len(parts) < 5:
+    if len(parts) != 5:
         raise ValueError("invalid JWE")
-    return dict(zip(_SEGMENTS, parts[:5]))
+    return dict(zip(_SEGMENTS, parts))
 
 
 def decode_protected(protected_b64):
@@ -62,16 +62,22 @@ def decode_protected(protected_b64):
     except UnicodeDecodeError as exc:
         raise ValueError("invalid header encoding") from exc
     try:
-        header = json.loads(text)
+        header = json.loads(text, object_pairs_hook=_no_duplicates)
     except ValueError as exc:
         raise ValueError("invalid header") from exc
     if not isinstance(header, dict):
-        header = {}
+        raise ValueError("invalid header")
+    if header.get("alg") != "dir":
+        raise ValueError("unsupported algorithm")
+    if header.get("enc") != "A256GCM":
+        raise ValueError("unsupported encryption algorithm")
     crit = header.get("crit", [])
     if not isinstance(crit, list) or not all(isinstance(item, str) for item in crit):
         raise ValueError("invalid crit header")
+    if any(item != "exp" for item in crit):
+        raise ValueError("unsupported critical parameter")
     exp = header.get("exp")
-    if exp is not None:
+    if "exp" in header:
         if isinstance(exp, bool) or not isinstance(exp, int):
             raise ValueError("invalid exp header")
         if "exp" not in crit:
@@ -107,13 +113,23 @@ def decrypt(token, key, now=None):
     iv = b64u_decode(parts["iv"])
     ciphertext = b64u_decode(parts["ciphertext"])
     tag = b64u_decode(parts["tag"])
+    if encrypted_key:
+        raise ValueError("encrypted key must be empty for dir")
+    if len(iv) != 12:
+        raise ValueError("invalid initialization vector length")
+    if len(tag) != 16:
+        raise ValueError("invalid authentication tag length")
     exp = header.get("exp")
-    if exp is not None:
+    if "exp" in header:
         if now is None:
             raise ValueError("exp requires an evaluation time")
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError("invalid evaluation time")
+        if now > exp:
+            raise ValueError("token expired")
     aad = parts["protected"].encode("ascii")
     expected = _tag(key_bytes, aad, iv, ciphertext)
-    if not hmac.compare_digest(tag, expected[: len(tag)]):
+    if not hmac.compare_digest(tag, expected):
         raise ValueError("authentication failed")
     stream = _keystream(key_bytes, aad, len(ciphertext))
     return bytes(a ^ b for a, b in zip(ciphertext, stream))
